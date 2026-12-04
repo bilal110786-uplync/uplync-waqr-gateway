@@ -6,8 +6,44 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pino from 'pino';
 import QRCode from 'qrcode';
-import makeWASocket, { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, downloadMediaMessage, makeInMemoryStore } from '@whiskeysockets/baileys';
+import makeWASocket, { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, downloadMediaMessage } from '@whiskeysockets/baileys';
 import { createGateway } from './gateway.js';
+
+// Minimal in-memory store (makeInMemoryStore was removed from Baileys).
+// Provides the surface the gateway uses: chats.all(), messages[jid],
+// loadMessage(jid, id) and bind(ev).
+function makeStore() {
+  const chats = new Map(); // jid -> { id }
+  const messages = new Map(); // jid -> array of messages (newest last, capped)
+  const rememberMsg = (m) => {
+    const jid = String(m?.key?.remoteJid || '');
+    if (!jid || !m?.key?.id) return;
+    chats.set(jid, { id: jid });
+    let arr = messages.get(jid);
+    if (!arr) { arr = []; messages.set(jid, arr); }
+    if (!arr.some((x) => x?.key?.id === m.key.id)) arr.push(m);
+    if (arr.length > 200) arr.splice(0, arr.length - 200);
+  };
+  return {
+    chats: { all: () => [...chats.values()] },
+    messages: new Proxy({}, {
+      get: (_, jid) => {
+        const arr = messages.get(String(jid)) || [];
+        return { array: arr, all: () => arr };
+      },
+    }),
+    loadMessage: async (jid, id) => (messages.get(String(jid)) || []).find((m) => m?.key?.id === id),
+    bind(ev) {
+      ev.on('messaging-history.set', ({ chats: cs = [], messages: ms = [] }) => {
+        for (const c of cs) if (c?.id) chats.set(String(c.id), { id: String(c.id) });
+        for (const m of ms) rememberMsg(m);
+      });
+      ev.on('messages.upsert', ({ messages: ms = [] }) => { for (const m of ms) rememberMsg(m); });
+      ev.on('chats.upsert', (cs = []) => { for (const c of cs) if (c?.id) chats.set(String(c.id), { id: String(c.id) }); });
+      ev.on('contacts.upsert', (cs = []) => { for (const c of cs) if (c?.id) chats.set(String(c.id), { id: String(c.id) }); });
+    },
+  };
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -64,7 +100,7 @@ const gateway = createGateway({
     // In-memory store: gives the gateway the chat list + oldest message
     // keys that on-demand history fetch (fetchMessageHistory) needs, and
     // lets Baileys retry media/decryption against known messages.
-    const store = makeInMemoryStore({ logger: baileysLogger });
+    const store = makeStore();
     const sock = makeWASocket({
       auth: state,
       version: waVersion,

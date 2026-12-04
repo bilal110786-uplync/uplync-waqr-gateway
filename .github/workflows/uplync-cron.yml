@@ -10,4 +10,4 @@ jobs:
       - name: Ping UpLync cron endpoint
         env:
           CRON_KEY: ${{ secrets.CRON_KEY }}
-        run: curl -sS "https://uplync.infinityfreeapp.com/api.php?r=cron&key=${CRON_KEY}"
+        run: curl -sS --retry 5 --retry-all-errors --retry-delay 5 --max-time 60 --http1.1 --tlsv1.2 -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36" "https://uplync.infinityfreeapp.com/api.php?r=cron&key=${CRON_KEY}"

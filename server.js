@@ -1,0 +1,62 @@
+// UpLync AI — WhatsApp QR gateway entry point.
+// Run:  npm install  &&  node server.js
+// Configuration comes from environment variables (see .env.example / README).
+import 'dotenv/config';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import pino from 'pino';
+import QRCode from 'qrcode';
+import makeWASocket, { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion } from '@whiskeysockets/baileys';
+import { createGateway } from './gateway.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+const PORT = Number(process.env.PORT || 3100);
+const HOST = process.env.HOST || '0.0.0.0';
+const SECRET = process.env.GATEWAY_SECRET || '';
+const WEBHOOK_URL = process.env.CLONE_WEBHOOK_URL || '';
+const SESSIONS_DIR = process.env.SESSIONS_DIR || path.join(__dirname, 'sessions');
+
+if (!SECRET) {
+  console.error('GATEWAY_SECRET is not set. Copy .env.example to .env, set a long random secret, and use the same secret in UpLync Settings -> WhatsApp QR.');
+  process.exit(1);
+}
+if (!WEBHOOK_URL) {
+  console.warn('CLONE_WEBHOOK_URL is not set: incoming WhatsApp messages will not reach UpLync. Set it to https://your-uplync-site/api.php?r=webhook-whatsapp-qr');
+}
+
+const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
+const baileysLogger = pino({ level: 'silent' });
+
+let waVersion;
+try {
+  const v = await fetchLatestBaileysVersion();
+  waVersion = v.version;
+  logger.info(`WhatsApp Web version ${waVersion.join('.')}`);
+} catch (e) {
+  logger.warn(`Could not fetch WhatsApp Web version, using library default: ${e.message}`);
+}
+
+const gateway = createGateway({
+  secret: SECRET,
+  webhookUrl: WEBHOOK_URL,
+  sessionsDir: SESSIONS_DIR,
+  logger,
+  loggedOutCode: DisconnectReason.loggedOut,
+  loadAuthState: (dir) => useMultiFileAuthState(dir),
+  toQrDataUrl: (qr) => QRCode.toDataURL(qr, { width: 320, margin: 2 }),
+  createSocket: async ({ state }) => makeWASocket({
+    auth: state,
+    version: waVersion,
+    logger: baileysLogger,
+    printQRInTerminal: false,
+    browser: ['UpLync AI', 'Chrome', '1.0.0'],
+    markOnlineOnConnect: false,
+  }),
+});
+
+gateway.server.listen(PORT, HOST, () => {
+  logger.info(`UpLync WhatsApp QR gateway listening on ${HOST}:${PORT}`);
+  logger.info(`Sessions directory: ${SESSIONS_DIR}`);
+  gateway.restoreAll().catch((e) => logger.warn(`restore: ${e.message}`));
+});

@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: uplync-waqr-gateway
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: node server.js
+    healthCheckPath: /health
+    envVars:
+      - key: GATEWAY_SECRET
+        sync: false
+      - key: CLONE_WEBHOOK_URL
+        value: https://uplync.infinityfreeapp.com/api.php?r=webhook-whatsapp-qr
+      - key: NODE_VERSION
+        value: "20"

@@ -882,6 +882,14 @@ export function createGateway(deps) {
       }
     }
     logger.info?.(`[wa-qr] session ${id}: history requested for ${requested}/${capped.length} chat(s), forwarded ${forwarded} inline message(s)`);
+    // History delivery also carries contact names; push an updated
+    // contacts set shortly after so the clone list enriches itself.
+    clearTimeout(s._contactsPushT);
+    s._contactsPushT = setTimeout(() => {
+      syncContacts(id).then((r) => {
+        if (r.ok && r.contacts.length) postWebhook({ sessionId: id, type: 'contacts', contacts: r.contacts });
+      }).catch(() => {});
+    }, 8000);
     return { ok: true, sessionId: id, chats: capped.length, requested, forwarded, count, errors };
   }
 

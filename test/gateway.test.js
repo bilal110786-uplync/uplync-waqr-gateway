@@ -11,6 +11,9 @@ import { createGateway, normalizePhone } from '../gateway.js';
 const SECRET = 'test-gateway-secret';
 let gateway, base, sessionsDir, fakeSock, sentMessages, webhookCalls;
 let webhookFailNext = 0; // number of upcoming webhook deliveries to fail
+let socketCount = 0;
+let failNextSocket = 0; // number of upcoming createSocket calls to fail
+let fetchHistoryCalls = [];
 
 function makeFakeSocket() {
   const ev = new EventEmitter();
@@ -19,9 +22,14 @@ function makeFakeSocket() {
     user: undefined,
     ended: false,
     loggedOut: false,
+    _historyMessages: [],
     async sendMessage(jid, content) {
       sentMessages.push({ jid, content });
       return { key: { id: 'MSG-' + sentMessages.length } };
+    },
+    async fetchMessageHistory(count, key, ts) {
+      fetchHistoryCalls.push({ count, key, ts });
+      return { messages: sock._historyMessages };
     },
     async logout() { sock.loggedOut = true; },
     end() { sock.ended = true; },
@@ -56,7 +64,12 @@ before(async () => {
       return { state: { fake: true }, saveCreds: async () => {} };
     },
     toQrDataUrl: async (qr) => 'data:image/png;base64,FAKE-' + qr,
-    createSocket: async () => { fakeSock = makeFakeSocket(); return fakeSock; },
+    createSocket: async () => {
+      socketCount += 1;
+      if (failNextSocket > 0) { failNextSocket -= 1; throw new Error('socket boom'); }
+      fakeSock = makeFakeSocket();
+      return fakeSock;
+    },
     fetchImpl: async (url, opts) => {
       if (webhookFailNext > 0) { webhookFailNext -= 1; throw new Error('clone unreachable'); }
       webhookCalls.push({ url, headers: opts.headers, body: JSON.parse(opts.body) });
@@ -372,4 +385,151 @@ test('send-location sends a WhatsApp location message and validates coordinates'
   assert.equal(badNum.status, 400);
   const badPhone = await call('POST', '/sessions/org-10/send-location', { to: '123', latitude: 24, longitude: 67 });
   assert.equal(badPhone.status, 400);
+});
+
+test('sync-history fetches per chat with the oldest known key and forwards inline messages as history', async () => {
+  await call('POST', '/sessions/org-11/start', {});
+  fakeSock.user = { id: '923213488231:1@s.whatsapp.net' };
+  fakeSock.ev.emit('connection.update', { connection: 'open' });
+  await tick();
+  // A live message teaches the gateway this chat's oldest known key.
+  fakeSock.ev.emit('messages.upsert', {
+    type: 'notify',
+    messages: [
+      { key: { remoteJid: '923464476299@s.whatsapp.net', fromMe: false, id: 'OLDKEY' }, message: { conversation: 'latest known' }, messageTimestamp: 1700000000 },
+    ],
+  });
+  await tick();
+  webhookCalls = [];
+  fetchHistoryCalls = [];
+  fakeSock._historyMessages = [
+    { key: { remoteJid: '923464476299@s.whatsapp.net', fromMe: true, id: 'HIST-B' }, message: { conversation: 'older reply' }, messageTimestamp: 1699991000 },
+    { key: { remoteJid: '923464476299@s.whatsapp.net', fromMe: false, id: 'HIST-A' }, message: { conversation: 'oldest question' }, messageTimestamp: 1699990000 },
+  ];
+  const r = await call('POST', '/sessions/org-11/sync-history', { chats: ['923464476299'], count: 50 });
+  assert.equal(r.status, 200);
+  assert.equal(r.json.ok, true);
+  assert.equal(r.json.chats, 1);
+  assert.equal(r.json.requested, 1);
+  assert.equal(r.json.forwarded, 2);
+  assert.equal(fetchHistoryCalls.length, 1);
+  assert.equal(fetchHistoryCalls[0].count, 50);
+  assert.equal(fetchHistoryCalls[0].key.remoteJid, '923464476299@s.whatsapp.net');
+  assert.equal(fetchHistoryCalls[0].key.id, 'OLDKEY');
+  assert.equal(fetchHistoryCalls[0].ts, 1700000000);
+  assert.equal(webhookCalls.length, 2);
+  assert.equal(webhookCalls[0].body.messageId, 'HIST-A'); // oldest first
+  assert.equal(webhookCalls[0].body.history, true);
+  assert.equal(webhookCalls[0].body.direction, 'in');
+  assert.equal(webhookCalls[0].body.timestamp, new Date(1699990000 * 1000).toISOString());
+  assert.equal(webhookCalls[1].body.messageId, 'HIST-B');
+  assert.equal(webhookCalls[1].body.history, true);
+  assert.equal(webhookCalls[1].body.direction, 'out');
+});
+
+test('sync-history caps chats at 50 and count at 100', async () => {
+  fetchHistoryCalls = [];
+  fakeSock._historyMessages = [];
+  const chats = [];
+  for (let i = 0; i < 60; i++) chats.push('92300123' + String(i).padStart(4, '0'));
+  const r = await call('POST', '/sessions/org-11/sync-history', { chats, count: 500 });
+  assert.equal(r.status, 200);
+  assert.equal(r.json.chats, 50);
+  assert.equal(r.json.requested, 50);
+  assert.equal(fetchHistoryCalls.length, 50);
+  assert.ok(fetchHistoryCalls.every((c) => c.count === 100));
+});
+
+test('sync-history on a disconnected session returns a clean 409', async () => {
+  const r = await call('POST', '/sessions/org-99/sync-history', { chats: ['923464476299'] });
+  assert.equal(r.status, 409);
+  assert.equal(r.json.ok, false);
+  assert.match(r.json.error, /not connected/);
+});
+
+test('sync-history without chats falls back to known chats', async () => {
+  await call('POST', '/sessions/org-12/start', {});
+  fakeSock.user = { id: '923213488231:1@s.whatsapp.net' };
+  fakeSock.ev.emit('connection.update', { connection: 'open' });
+  await tick();
+  fakeSock.ev.emit('messages.upsert', {
+    type: 'notify',
+    messages: [
+      { key: { remoteJid: '923219876543@s.whatsapp.net', fromMe: false, id: 'K1' }, message: { conversation: 'hi' }, messageTimestamp: 1700001000 },
+    ],
+  });
+  await tick();
+  fetchHistoryCalls = [];
+  const r = await call('POST', '/sessions/org-12/sync-history', {});
+  assert.equal(r.status, 200);
+  assert.equal(r.json.chats, 1);
+  assert.equal(fetchHistoryCalls[0].key.remoteJid, '923219876543@s.whatsapp.net');
+  assert.equal(fetchHistoryCalls[0].key.id, 'K1');
+});
+
+test('sync-history uses Baileys store chats and oldest store key when present', async () => {
+  await call('POST', '/sessions/org-13/start', {});
+  fakeSock.store = {
+    chats: { all: () => [{ id: '923111222333@s.whatsapp.net' }] },
+    messages: {
+      '923111222333@s.whatsapp.net': {
+        array: [
+          { key: { id: 'STORE-NEW', fromMe: false }, messageTimestamp: 1690000000 },
+          { key: { id: 'STORE-OLD', fromMe: true }, messageTimestamp: 1680000000 },
+        ],
+      },
+    },
+  };
+  fakeSock.user = { id: '923213488231:1@s.whatsapp.net' };
+  fakeSock.ev.emit('connection.update', { connection: 'open' });
+  await tick();
+  fetchHistoryCalls = [];
+  const r = await call('POST', '/sessions/org-13/sync-history', {});
+  assert.equal(r.status, 200);
+  assert.equal(r.json.chats, 1);
+  assert.equal(fetchHistoryCalls[0].key.id, 'STORE-OLD');
+  assert.equal(fetchHistoryCalls[0].ts, 1680000000);
+});
+
+test('reconnect chain survives a failed socket start', async () => {
+  await call('POST', '/sessions/org-14/start', {});
+  fakeSock.user = { id: '923213488231:1@s.whatsapp.net' };
+  fakeSock.ev.emit('connection.update', { connection: 'open' });
+  await tick();
+  const before = socketCount;
+  failNextSocket = 1; // first reconnect attempt throws inside createSocket
+  fakeSock.ev.emit('connection.update', { connection: 'close', lastDisconnect: { error: { output: { statusCode: 408 } } } });
+  // 2s backoff -> failed start -> 4s backoff -> successful start.
+  const deadline = Date.now() + 14000;
+  let connected = false;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 400));
+    if (socketCount >= before + 2) {
+      fakeSock.user = { id: '923213488231:1@s.whatsapp.net' };
+      fakeSock.ev.emit('connection.update', { connection: 'open' });
+      await tick();
+      const st = await call('GET', '/sessions/org-14/status');
+      if (st.json.status === 'connected') { connected = true; break; }
+    }
+  }
+  assert.equal(connected, true);
+  assert.ok(socketCount >= before + 2);
+});
+
+test('connection-replaced (440) stops reconnecting but keeps auth', async () => {
+  await call('POST', '/sessions/org-15/start', {});
+  fakeSock.user = { id: '923213488231:1@s.whatsapp.net' };
+  fakeSock.ev.emit('connection.update', { connection: 'open' });
+  await tick();
+  const before = socketCount;
+  fakeSock.ev.emit('connection.update', { connection: 'close', lastDisconnect: { error: { output: { statusCode: 440 } } } });
+  await tick();
+  const st = await call('GET', '/sessions/org-15/status');
+  assert.equal(st.json.status, 'disconnected');
+  await new Promise((r) => setTimeout(r, 2600));
+  assert.equal(socketCount, before); // no reconnect fight
+  assert.ok(fs.existsSync(path.join(sessionsDir, 'org-15', 'creds.json'))); // auth kept
+  const restart = await call('POST', '/sessions/org-15/start', {});
+  assert.equal(restart.status, 200);
+  assert.equal(socketCount, before + 1); // explicit start reconnects
 });

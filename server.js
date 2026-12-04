@@ -80,7 +80,7 @@ if (CRON_KEY && WEBHOOK_URL) {
   const cronUrl = WEBHOOK_URL.replace(/r=webhook-whatsapp-qr.*$/, 'r=cron') + '&key=' + encodeURIComponent(CRON_KEY);
   const pingCron = async () => {
     try {
-      const res = await fetch(cronUrl, { headers: { 'User-Agent': 'UpLync-Gateway-Cron/1.0' } });
+      const res = await gateway.cloneFetch(cronUrl);
       logger.info(`Cron ping: HTTP ${res.status}`);
     } catch (e) {
       logger.warn(`Cron ping failed: ${e.message}`);

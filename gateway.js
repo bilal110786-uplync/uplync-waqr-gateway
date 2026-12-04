@@ -14,6 +14,7 @@
 //   GET  /sessions/:id/status        -> { ok, sessionId, status, phone, qr? }
 //   POST /sessions/:id/send          -> { ok, messageId }        { to, text }
 //   POST /sessions/:id/send-media    -> { ok, messageId }        { to, mediaUrl, caption? }
+//   POST /sessions/:id/send-location -> { ok, messageId }        { to, latitude, longitude, name?, address? }
 //   POST /sessions/:id/logout        -> { ok, sessionId, status }
 // status is one of: disconnected | qr | connecting | connected
 //
@@ -56,6 +57,11 @@ function extractText(message) {
   if (message.documentMessage) return '[document]';
   if (message.audioMessage) return '[audio]';
   if (message.stickerMessage) return '[sticker]';
+  const loc = message.locationMessage;
+  if (loc && typeof loc.degreesLatitude === 'number' && typeof loc.degreesLongitude === 'number') {
+    const label = loc.name || loc.address || 'Location';
+    return '📍 ' + label + ': https://www.google.com/maps?q=' + loc.degreesLatitude + ',' + loc.degreesLongitude;
+  }
   return '';
 }
 
@@ -63,6 +69,42 @@ function tsToIso(ts) {
   const n = typeof ts === 'object' && ts !== null && typeof ts.toNumber === 'function' ? ts.toNumber() : Number(ts);
   if (!Number.isFinite(n) || n <= 0) return new Date().toISOString();
   return new Date(n * 1000).toISOString();
+}
+
+// InfinityFree serves a JavaScript AES challenge (aes.js / __test cookie) to
+// non-browser clients. Solve it once per origin and reuse the cookie so
+// webhook, auth-backup and cron calls reach the clone API.
+// crypto already required above
+const CLONE_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36';
+const cloneCookies = new Map();
+
+function solveChallengeCookie(html) {
+  const m = String(html || '').match(/a=toNumbers\("([0-9a-fA-F]+)"\),b=toNumbers\("([0-9a-fA-F]+)"\),c=toNumbers\("([0-9a-fA-F]+)"\)/);
+  if (!m) return null;
+  try {
+    const d = crypto.createDecipheriv('aes-128-cbc', Buffer.from(m[1], 'hex'), Buffer.from(m[2], 'hex'));
+    d.setAutoPadding(false);
+    const pt = Buffer.concat([d.update(Buffer.from(m[3], 'hex')), d.final()]);
+    return '__test=' + pt.toString('hex');
+  } catch { return null; }
+}
+
+async function cloneFetch(fetchImpl, url, opts = {}) {
+  const origin = new URL(url).origin;
+  const doFetch = (cookie) => fetchImpl(url, {
+    ...opts,
+    headers: { 'User-Agent': CLONE_UA, ...(opts.headers || {}), ...(cookie ? { Cookie: cookie } : {}) },
+  });
+  let res = await doFetch(cloneCookies.get(origin));
+  const text = await res.clone().text().catch(() => '');
+  if (text.includes('/aes.js') && text.includes('toNumbers')) {
+    const cookie = solveChallengeCookie(text);
+    if (cookie) {
+      cloneCookies.set(origin, cookie);
+      res = await doFetch(cookie);
+    }
+  }
+  return res;
 }
 
 export function createGateway(deps) {
@@ -103,7 +145,7 @@ export function createGateway(deps) {
     try {
       const u = new URL(url);
       u.searchParams.set('sessionId', id);
-      const res = await fetchImpl(u.toString(), { headers: { 'X-Gateway-Secret': secret } });
+      const res = await cloneFetch(fetchImpl, u.toString(), { headers: { 'X-Gateway-Secret': secret } });
       if (!res || !res.ok) return false;
       const data = await res.json().catch(() => null);
       const files = data?.data?.files || data?.files || {};
@@ -145,7 +187,7 @@ export function createGateway(deps) {
         files[name] = fs.readFileSync(fp).toString('base64');
       }
       if (Object.keys(files).length === 0) return;
-      const res = await fetchImpl(url, {
+      const res = await cloneFetch(fetchImpl, url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Gateway-Secret': secret },
         body: JSON.stringify({ sessionId: id, files }),
@@ -160,7 +202,7 @@ export function createGateway(deps) {
     const url = cloneApiUrl('waqr-auth-clear');
     if (!url) return;
     try {
-      await fetchImpl(url, {
+      await cloneFetch(fetchImpl, url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Gateway-Secret': secret },
         body: JSON.stringify({ sessionId: id }),
@@ -189,7 +231,7 @@ export function createGateway(deps) {
     const body = JSON.stringify(payload);
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        const res = await fetchImpl(webhookUrl, {
+        const res = await cloneFetch(fetchImpl, webhookUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'X-Gateway-Secret': secret },
           body,
@@ -388,6 +430,29 @@ export function createGateway(deps) {
     }
   }
 
+  async function sendLocation(id, to, latitude, longitude, name, address) {
+    const s = getSession(id);
+    if ((s.status !== 'connected' || !s.sock) && !(await waitConnected(s))) {
+      return { ok: false, http: 409, error: 'WhatsApp session is not connected. Scan the QR code to connect first.' };
+    }
+    const digits = normalizePhone(to);
+    if (!isValidPhone(digits)) return { ok: false, http: 400, error: 'Invalid phone number. Use international format, e.g. 923001234567.' };
+    const lat = Number(latitude);
+    const lng = Number(longitude);
+    if (!Number.isFinite(lat) || lat < -90 || lat > 90 || !Number.isFinite(lng) || lng < -180 || lng > 180) {
+      return { ok: false, http: 400, error: 'Invalid location coordinates.' };
+    }
+    try {
+      const location = { degreesLatitude: lat, degreesLongitude: lng };
+      if (name) location.name = String(name);
+      if (address) location.address = String(address);
+      const sent = await s.sock.sendMessage(digits + '@s.whatsapp.net', { location });
+      return { ok: true, messageId: String(sent?.key?.id || '') };
+    } catch (e) {
+      return { ok: false, http: 502, error: 'WhatsApp location send failed: ' + e.message };
+    }
+  }
+
   async function logout(id) {
     const s = getSession(id);
     s.stopped = true;
@@ -485,6 +550,11 @@ export function createGateway(deps) {
           const r = await sendMedia(id, b.to, b.mediaUrl, b.caption);
           return sendJson(res, r.ok ? 200 : r.http, r.ok ? { ok: true, messageId: r.messageId } : { ok: false, error: r.error });
         }
+        if (req.method === 'POST' && action === 'send-location') {
+          const b = await readBody(req);
+          const r = await sendLocation(id, b.to, b.latitude, b.longitude, b.name, b.address);
+          return sendJson(res, r.ok ? 200 : r.http, r.ok ? { ok: true, messageId: r.messageId } : { ok: false, error: r.error });
+        }
         if (req.method === 'POST' && action === 'logout') {
           const s = await logout(id);
           return sendJson(res, 200, statusPayload(s));
@@ -499,6 +569,7 @@ export function createGateway(deps) {
   });
 
   return {
+    cloneFetch: (url, opts) => cloneFetch(fetchImpl, url, opts),
     server,
     sessions,
     startSession,

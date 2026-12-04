@@ -294,6 +294,7 @@ export function createGateway(deps) {
         // the Baileys store when server.js binds one).
         knownChats: new Map(),
         names: new Map(),
+        pics: new Map(), // jid -> { url, at } profile picture cache
         forwardMessage: null,
       };
       sessions.set(id, s);
@@ -316,6 +317,46 @@ export function createGateway(deps) {
     }
     if (ts > entry.newestTs) entry.newestTs = ts;
     if (!entry.oldestTs) entry.oldestTs = ts;
+  }
+
+  // Profile picture URL for a chat JID (cached 6h; misses cached 1h).
+  async function fetchPic(s, jid) {
+    const j = String(jid || '');
+    if (!j || !s.sock || typeof s.sock.profilePictureUrl !== 'function') return '';
+    const hit = s.pics.get(j);
+    const now = Date.now();
+    if (hit && now - hit.at < (hit.url ? 6 * 3600e3 : 3600e3)) return hit.url;
+    let url = '';
+    try {
+      url = String(await Promise.race([
+        s.sock.profilePictureUrl(j, 'image'),
+        new Promise((_, rej) => setTimeout(() => rej(new Error('pic timeout')), 6000)),
+      ]) || '');
+    } catch { url = ''; }
+    s.pics.set(j, { url, at: now });
+    return url;
+  }
+
+  // All known contacts with names + profile pictures (for the clone's
+  // name/avatar sync). Fetches pictures for chats that have none cached.
+  async function syncContacts(id) {
+    const s = sessions.get(id);
+    if (!s || !s.sock || s.status !== 'connected') return { ok: false, http: 409, error: 'WhatsApp session is not connected.' };
+    const peers = new Map();
+    for (const entry of s.knownChats.values()) {
+      if (entry.peer) peers.set(entry.peer, entry.jid);
+    }
+    for (const peer of s.names.keys()) {
+      if (!peers.has(peer)) peers.set(peer, peer + '@s.whatsapp.net');
+    }
+    const contacts = [];
+    let fetched = 0;
+    for (const [peer, jid] of peers) {
+      let pic = (s.pics.get(jid) || {}).url || '';
+      if (!pic && fetched < 120) { pic = await fetchPic(s, jid); fetched += 1; }
+      contacts.push({ peer, name: s.names.get(peer) || '', profilePicUrl: pic });
+    }
+    return { ok: true, sessionId: id, contacts };
   }
 
   function toChatJid(raw) {
@@ -475,6 +516,13 @@ export function createGateway(deps) {
             logger.info?.(`[wa-qr] session ${id} connected as ${s.phone || 'unknown'}`);
             emitStatus(s);
             pushAuthSoon(id);
+            // Push names + profile pictures to the clone shortly after
+            // connect (history events usually land within seconds).
+            setTimeout(() => {
+              syncContacts(id).then((r) => {
+                if (r.ok && r.contacts.length) postWebhook({ sessionId: id, type: 'contacts', contacts: r.contacts });
+              }).catch(() => {});
+            }, 8000);
           }
           if (connection === 'close') {
             const code = lastDisconnect?.error?.output?.statusCode;
@@ -548,6 +596,7 @@ export function createGateway(deps) {
           status: fromMe ? 'sent' : 'received',
           pushName,
           contactName: s.names.get(peer) || '',
+          profilePicUrl: await fetchPic(s, String(m.key?.remoteJid || peer + '@s.whatsapp.net')),
         };
         if (history) payload.history = true;
         if (content.location) {
@@ -922,6 +971,12 @@ export function createGateway(deps) {
             ? { ok: true, sessionId: r.sessionId, chats: r.chats, requested: r.requested, forwarded: r.forwarded, count: r.count, errors: r.errors }
             : { ok: false, error: r.error });
         }
+        if (req.method === 'POST' && action === 'sync-contacts') {
+          const r = await syncContacts(id);
+          return sendJson(res, r.ok ? 200 : r.http, r.ok
+            ? { ok: true, sessionId: r.sessionId, contacts: r.contacts }
+            : { ok: false, error: r.error });
+        }
         if (req.method === 'POST' && action === 'logout') {
           const s = await logout(id);
           return sendJson(res, 200, statusPayload(s));
@@ -943,6 +998,7 @@ export function createGateway(deps) {
     sessions,
     startSession,
     syncHistory,
+    syncContacts,
     // Resume every saved session (called once at boot by server.js).
     async restoreAll() {
       let ids = [];

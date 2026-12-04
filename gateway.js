@@ -293,6 +293,7 @@ export function createGateway(deps) {
         // a fresh pairing, so restored sessions rely on this index (plus
         // the Baileys store when server.js binds one).
         knownChats: new Map(),
+        names: new Map(),
         forwardMessage: null,
       };
       sessions.set(id, s);
@@ -535,6 +536,8 @@ export function createGateway(deps) {
         if (!content) return; // protocol/reaction-only: nothing to show
         rememberChat(s, String(m.key?.remoteJid || peer + '@s.whatsapp.net'), m.key, longToNumber(m.messageTimestamp));
         const fromMe = !!m.key?.fromMe;
+        const pushName = String(m.pushName || '');
+        if (!fromMe && pushName) s.names.set(peer, pushName);
         const payload = {
           sessionId: id, type: 'message',
           from: peer,
@@ -543,7 +546,8 @@ export function createGateway(deps) {
           messageId: String(m.key?.id || ''),
           timestamp: tsToIso(m.messageTimestamp),
           status: fromMe ? 'sent' : 'received',
-          pushName: String(m.pushName || ''),
+          pushName,
+          contactName: s.names.get(peer) || '',
         };
         if (history) payload.history = true;
         if (content.location) {
@@ -584,10 +588,29 @@ export function createGateway(deps) {
       // Old chats arrive here after a (re)link when syncFullHistory is on.
       // Forward the newest HISTORY_CAP messages oldest-first; the clone
       // dedupes by messageId and keeps the original timestamps.
+      sock.ev.on('contacts.upsert', (contacts) => {
+        try {
+          for (const ct of contacts || []) {
+            const cname = String(ct?.name || ct?.notify || '');
+            const cpeer = String(ct?.id || '').replace(/@.*$/, '');
+            if (cname && /^\d+$/.test(cpeer)) s.names.set(cpeer, cname);
+          }
+        } catch (e) { logger.warn?.(`[wa-qr] contacts.upsert ${id}: ${e.message}`); }
+      });
       sock.ev.on('messaging-history.set', async (event) => {
         try {
           for (const chat of event?.chats || []) {
-            if (chat?.id) rememberChat(s, String(chat.id), null, longToNumber(chat.conversationTimestamp));
+            if (chat?.id) {
+              rememberChat(s, String(chat.id), null, longToNumber(chat.conversationTimestamp));
+              const cname = String(chat.name || chat.notify || '');
+              const cpeer = String(chat.id).replace(/@.*$/, '');
+              if (cname && /^\d+$/.test(cpeer)) s.names.set(cpeer, cname);
+            }
+          }
+          for (const ct of event?.contacts || []) {
+            const cname = String(ct?.name || ct?.notify || '');
+            const cpeer = String(ct?.id || '').replace(/@.*$/, '');
+            if (cname && /^\d+$/.test(cpeer)) s.names.set(cpeer, cname);
           }
           const msgs = Array.isArray(event?.messages) ? event.messages.slice() : [];
           if (!msgs.length) return;

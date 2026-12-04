@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pino from 'pino';
 import QRCode from 'qrcode';
-import makeWASocket, { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion } from '@whiskeysockets/baileys';
+import makeWASocket, { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, downloadMediaMessage } from '@whiskeysockets/baileys';
 import { createGateway } from './gateway.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -55,6 +55,10 @@ const gateway = createGateway({
   logger,
   loggedOutCode: DisconnectReason.loggedOut,
   loadAuthState: (dir) => useMultiFileAuthState(dir),
+  // Inbound media (photos/videos/documents) is downloaded so the clone can
+  // store and display it; reuploadRequest lets Baileys refresh expired
+  // media URLs through the live socket.
+  downloadMediaImpl: (msg, sock) => downloadMediaMessage(msg, 'buffer', {}, { logger: baileysLogger, reuploadRequest: sock?.updateMediaMessage }),
   toQrDataUrl: (qr) => QRCode.toDataURL(qr, { width: 320, margin: 2 }),
   createSocket: async ({ state }) => makeWASocket({
     auth: state,
@@ -63,6 +67,9 @@ const gateway = createGateway({
     printQRInTerminal: false,
     browser: ['UpLync AI', 'Chrome', '1.0.0'],
     markOnlineOnConnect: false,
+    // Ask WhatsApp for the full chat history on (re)link so old
+    // conversations sync into UpLync instead of starting empty.
+    syncFullHistory: true,
   }),
 });
 

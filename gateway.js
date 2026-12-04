@@ -20,7 +20,11 @@
 //
 // Incoming messages and connection changes are POSTed to CLONE_WEBHOOK_URL
 // with the same secret header:
-//   { sessionId, type: "message", from, text, messageId, timestamp, status: "received", pushName }
+//   { sessionId, type: "message", from, direction, text, messageId, timestamp,
+//     status: "received"|"sent", pushName, history?,
+//     mediaType?, mediaData?, mediaMime?, fileName?,
+//     latitude?, longitude?, name?, address? }
+//   { sessionId, type: "receipt", messageId, status: "delivered"|"read", timestamp }
 //   { sessionId, type: "status",  status, phone, timestamp }
 import http from 'node:http';
 import fs from 'node:fs';
@@ -29,6 +33,11 @@ import crypto from 'node:crypto';
 
 const SESSION_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const MAX_BODY = 1024 * 1024;
+const MAX_MEDIA_BYTES = 8 * 1024 * 1024; // matches the clone's upload cap
+const HISTORY_CAP = 200; // messages forwarded per history-sync event
+const WEBHOOK_QUEUE_CAP = 200;
+const WEBHOOK_MAX_ATTEMPTS = 20;
+const MEDIA_PLACEHOLDERS = { image: '[Photo]', video: '[Video]', document: '[Document]', audio: '[Audio]', sticker: '[Sticker]' };
 
 export function normalizePhone(input) {
   let d = String(input ?? '').replace(/[^\d]/g, '');
@@ -45,23 +54,76 @@ function phoneFromJid(jid) {
   return String(jid ?? '').split('@')[0].split(':')[0].replace(/[^\d]/g, '');
 }
 
-function extractText(message) {
-  if (!message || typeof message !== 'object') return '';
-  if (typeof message.conversation === 'string') return message.conversation;
-  const ext = message.extendedTextMessage;
-  if (ext && typeof ext.text === 'string') return ext.text;
-  const img = message.imageMessage;
-  if (img) return typeof img.caption === 'string' && img.caption !== '' ? img.caption : '[image]';
-  const vid = message.videoMessage;
-  if (vid) return typeof vid.caption === 'string' && vid.caption !== '' ? vid.caption : '[video]';
-  if (message.documentMessage) return '[document]';
-  if (message.audioMessage) return '[audio]';
-  if (message.stickerMessage) return '[sticker]';
-  const loc = message.locationMessage;
-  if (loc && typeof loc.degreesLatitude === 'number' && typeof loc.degreesLongitude === 'number') {
-    const label = loc.name || loc.address || 'Location';
-    return '📍 ' + label + ': https://www.google.com/maps?q=' + loc.degreesLatitude + ',' + loc.degreesLongitude;
+function unwrapMessage(message) {
+  // Baileys often wraps content (ephemeral / view-once); unwrap to the
+  // inner message so text/media extraction sees the real payload.
+  let m = message;
+  for (let i = 0; i < 4 && m && typeof m === 'object'; i++) {
+    const inner = m.ephemeralMessage?.message || m.viewOnceMessage?.message || m.viewOnceMessageV2?.message || m.viewOnceMessageV2Extension?.message || m.documentWithCaptionMessage?.message;
+    if (!inner) break;
+    m = inner;
   }
+  return m;
+}
+
+function longToNumber(v) {
+  if (v && typeof v === 'object' && typeof v.toNumber === 'function') return v.toNumber();
+  const n = Number(v);
+  return Number.isFinite(n) ? n : 0;
+}
+
+// Extract everything forwardable from a Baileys message. Returns null for
+// protocol/reaction-only messages that carry no text, media or location.
+function extractContent(message) {
+  const m = unwrapMessage(message);
+  if (!m || typeof m !== 'object') return null;
+  if (typeof m.conversation === 'string' && m.conversation !== '') return { text: m.conversation };
+  const ext = m.extendedTextMessage;
+  if (ext && typeof ext.text === 'string' && ext.text !== '') return { text: ext.text };
+  const loc = m.locationMessage || m.liveLocationMessage;
+  if (loc && typeof loc.degreesLatitude === 'number' && typeof loc.degreesLongitude === 'number') {
+    return {
+      text: '',
+      location: {
+        latitude: loc.degreesLatitude, longitude: loc.degreesLongitude,
+        name: String(loc.name || ''), address: String(loc.address || ''),
+      },
+    };
+  }
+  const mediaKinds = [
+    ['imageMessage', 'image'], ['videoMessage', 'video'], ['documentMessage', 'document'],
+    ['audioMessage', 'audio'], ['stickerMessage', 'sticker'],
+  ];
+  for (const [key, mediaType] of mediaKinds) {
+    const part = m[key];
+    if (!part) continue;
+    return {
+      text: typeof part.caption === 'string' ? part.caption : '',
+      mediaType,
+      mediaMime: String(part.mimetype || ''),
+      fileName: String(part.fileName || part.title || ''),
+      mediaSize: longToNumber(part.fileLength),
+    };
+  }
+  const btn = m.buttonsMessage;
+  if (btn && typeof btn.contentText === 'string' && btn.contentText !== '') return { text: btn.contentText };
+  const list = m.listMessage;
+  if (list && typeof list.description === 'string' && list.description !== '') return { text: list.description };
+  const tpl = m.templateMessage?.hydratedTemplate;
+  if (tpl && typeof tpl.hydratedContentText === 'string' && tpl.hydratedContentText !== '') return { text: tpl.hydratedContentText };
+  return null;
+}
+
+// Resolve the peer's phone number. Modern WhatsApp chats may be addressed
+// by LID (@lid); Baileys then carries the phone JID in remoteJidAlt.
+// Returns '' for groups/broadcasts/newsletters and unmappable LIDs.
+function resolvePeerPhone(m) {
+  const key = m?.key || {};
+  const jid = String(key.remoteJid || '');
+  if (jid.endsWith('@s.whatsapp.net')) return phoneFromJid(jid);
+  if (jid.endsWith('@g.us') || jid.endsWith('@broadcast') || jid.endsWith('@newsletter')) return '';
+  const alt = String(key.remoteJidAlt || '');
+  if (alt.endsWith('@s.whatsapp.net')) return phoneFromJid(alt);
   return '';
 }
 
@@ -113,6 +175,8 @@ export function createGateway(deps) {
     loadAuthState,     // async (authDir) -> { state, saveCreds }
     toQrDataUrl,       // async (qrString) -> data URL string
     fetchImpl = globalThis.fetch,
+    downloadMediaImpl = null, // async (message, sock) -> Buffer (Baileys downloadMediaMessage)
+    webhookRetryMs = 30000,   // queue flush interval (tests may shorten)
     sessionsDir,
     secret,
     webhookUrl = '',
@@ -226,22 +290,55 @@ export function createGateway(deps) {
     return s;
   }
 
+  // ---- Webhook delivery with a retry queue ----------------------------
+  // A fire-and-forget POST loses inbound messages whenever the clone is
+  // briefly unreachable (host challenge, sleep, deploy). Failed payloads
+  // are queued and retried every webhookRetryMs; the clone dedupes by
+  // messageId, so redelivery is safe.
+  const webhookQueue = []; // { payload, attempts }
+  const lidLogged = new Set();
+
+  async function deliverWebhook(payload) {
+    if (!webhookUrl) return true;
+    try {
+      const res = await cloneFetch(fetchImpl, webhookUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Gateway-Secret': secret },
+        body: JSON.stringify(payload),
+      });
+      if (res && res.ok) return true;
+      logger.warn?.(`[wa-qr] webhook HTTP ${res ? res.status : '?'} for session ${payload.sessionId}`);
+      return false;
+    } catch (e) {
+      logger.warn?.(`[wa-qr] webhook failed for session ${payload.sessionId}: ${e.message}`);
+      return false;
+    }
+  }
+
+  async function flushWebhookQueue() {
+    if (!webhookQueue.length) return;
+    const batch = webhookQueue.splice(0, webhookQueue.length);
+    for (const item of batch) {
+      if (await deliverWebhook(item.payload)) continue;
+      item.attempts += 1;
+      if (item.attempts > WEBHOOK_MAX_ATTEMPTS) {
+        logger.warn?.(`[wa-qr] dropping webhook after ${WEBHOOK_MAX_ATTEMPTS} attempts (session ${item.payload.sessionId}, type ${item.payload.type})`);
+      } else {
+        webhookQueue.push(item);
+      }
+    }
+  }
+
+  const webhookTimer = setInterval(() => { flushWebhookQueue().catch(() => {}); }, webhookRetryMs);
+  if (typeof webhookTimer.unref === 'function') webhookTimer.unref();
+
   async function postWebhook(payload) {
     if (!webhookUrl) return;
-    const body = JSON.stringify(payload);
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const res = await cloneFetch(fetchImpl, webhookUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'X-Gateway-Secret': secret },
-          body,
-        });
-        if (res && res.ok) return;
-        logger.warn?.(`[wa-qr] webhook HTTP ${res ? res.status : '?'} for session ${payload.sessionId}`);
-      } catch (e) {
-        logger.warn?.(`[wa-qr] webhook failed for session ${payload.sessionId}: ${e.message}`);
-      }
-      if (attempt === 0) await new Promise((r) => setTimeout(r, 2000));
+    if (await deliverWebhook(payload)) return;
+    webhookQueue.push({ payload, attempts: 1 });
+    while (webhookQueue.length > WEBHOOK_QUEUE_CAP) {
+      const dropped = webhookQueue.shift();
+      logger.warn?.(`[wa-qr] webhook queue full; dropping oldest (session ${dropped.payload.sessionId}, type ${dropped.payload.type})`);
     }
   }
 
@@ -329,26 +426,99 @@ export function createGateway(deps) {
         }
       });
 
+      // Forward one WhatsApp message (live or history) to the clone.
+      // Media bytes ride along when downloadable within the clone's cap;
+      // otherwise the clone still records the message with a placeholder.
+      async function forwardMessage(m, history) {
+        const peer = resolvePeerPhone(m);
+        if (!peer) {
+          const jid = String(m?.key?.remoteJid || '');
+          if (jid.endsWith('@lid') && !lidLogged.has(jid)) {
+            lidLogged.add(jid);
+            logger.info?.(`[wa-qr] session ${id}: skipping LID chat ${jid} (no phone mapping)`);
+          }
+          return;
+        }
+        const content = extractContent(m?.message);
+        if (!content) return; // protocol/reaction-only: nothing to show
+        const fromMe = !!m.key?.fromMe;
+        const payload = {
+          sessionId: id, type: 'message',
+          from: peer,
+          direction: fromMe ? 'out' : 'in',
+          text: content.text || '',
+          messageId: String(m.key?.id || ''),
+          timestamp: tsToIso(m.messageTimestamp),
+          status: fromMe ? 'sent' : 'received',
+          pushName: String(m.pushName || ''),
+        };
+        if (history) payload.history = true;
+        if (content.location) {
+          payload.latitude = content.location.latitude;
+          payload.longitude = content.location.longitude;
+          payload.name = content.location.name;
+          payload.address = content.location.address;
+        }
+        if (content.mediaType) {
+          payload.mediaType = content.mediaType;
+          payload.mediaMime = content.mediaMime || '';
+          if (content.fileName) payload.fileName = content.fileName;
+          let bytes = null;
+          if (downloadMediaImpl && (!content.mediaSize || content.mediaSize <= MAX_MEDIA_BYTES)) {
+            try {
+              const buf = await downloadMediaImpl(m, sock);
+              if (buf && buf.length > 0 && buf.length <= MAX_MEDIA_BYTES) bytes = buf;
+            } catch (e) {
+              logger.warn?.(`[wa-qr] media download ${id}/${payload.messageId}: ${e.message}`);
+            }
+          }
+          if (bytes) payload.mediaData = Buffer.from(bytes).toString('base64');
+          else if (!payload.text) payload.text = MEDIA_PLACEHOLDERS[content.mediaType] || '[Media]';
+        }
+        await postWebhook(payload);
+      }
+
       sock.ev.on('messages.upsert', async (event) => {
         try {
-          if (!event || event.type !== 'notify') return;
-          for (const m of event.messages || []) {
-            const jid = m?.key?.remoteJid || '';
-            if (!jid.endsWith('@s.whatsapp.net')) continue; // skip groups/broadcasts
-            if (m.key.fromMe) continue;
-            const text = extractText(m.message);
-            if (text === '') continue;
+          if (!event || (event.type !== 'notify' && event.type !== 'append')) return;
+          for (const m of event.messages || []) await forwardMessage(m, false);
+        } catch (e) {
+          logger.warn?.(`[wa-qr] messages.upsert ${id}: ${e.message}`);
+        }
+      });
+
+      // Old chats arrive here after a (re)link when syncFullHistory is on.
+      // Forward the newest HISTORY_CAP messages oldest-first; the clone
+      // dedupes by messageId and keeps the original timestamps.
+      sock.ev.on('messaging-history.set', async (event) => {
+        try {
+          const msgs = Array.isArray(event?.messages) ? event.messages.slice() : [];
+          if (!msgs.length) return;
+          msgs.sort((a, b) => longToNumber(b?.messageTimestamp) - longToNumber(a?.messageTimestamp));
+          const batch = msgs.slice(0, HISTORY_CAP).reverse();
+          logger.info?.(`[wa-qr] session ${id}: history sync, forwarding ${batch.length} of ${msgs.length} messages`);
+          for (const m of batch) await forwardMessage(m, true);
+        } catch (e) {
+          logger.warn?.(`[wa-qr] messaging-history.set ${id}: ${e.message}`);
+        }
+      });
+
+      // Delivery/read receipts for messages this session sent.
+      sock.ev.on('messages.update', async (updates) => {
+        try {
+          for (const u of updates || []) {
+            const status = longToNumber(u?.update?.status);
+            if (status < 3) continue; // 3 = delivered, 4 = read, 5 = played
+            const messageId = String(u?.key?.id || '');
+            if (!messageId) continue;
             await postWebhook({
-              sessionId: id, type: 'message',
-              from: phoneFromJid(jid), text,
-              messageId: String(m.key.id || ''),
-              timestamp: tsToIso(m.messageTimestamp),
-              status: 'received',
-              pushName: String(m.pushName || ''),
+              sessionId: id, type: 'receipt', messageId,
+              status: status >= 4 ? 'read' : 'delivered',
+              timestamp: new Date().toISOString(),
             });
           }
         } catch (e) {
-          logger.warn?.(`[wa-qr] messages.upsert ${id}: ${e.message}`);
+          logger.warn?.(`[wa-qr] messages.update ${id}: ${e.message}`);
         }
       });
 
@@ -570,6 +740,8 @@ export function createGateway(deps) {
 
   return {
     cloneFetch: (url, opts) => cloneFetch(fetchImpl, url, opts),
+    flushWebhookQueue,
+    webhookQueue,
     server,
     sessions,
     startSession,

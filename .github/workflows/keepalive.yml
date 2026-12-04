@@ -1,7 +1,5 @@
 name: keepalive
 on:
-  schedule:
-    - cron: "*/10 * * * *"
   workflow_dispatch:
 jobs:
   ping:
@@ -9,3 +7,12 @@ jobs:
     steps:
       - name: Ping gateway health
         run: curl -fsS --max-time 90 https://uplync-waqr-gateway.onrender.com/health || true
+
+
+
+
+
+
+
+
+

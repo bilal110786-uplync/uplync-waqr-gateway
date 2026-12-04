@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pino from 'pino';
 import QRCode from 'qrcode';
-import makeWASocket, { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, downloadMediaMessage } from '@whiskeysockets/baileys';
+import makeWASocket, { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, downloadMediaMessage, makeInMemoryStore } from '@whiskeysockets/baileys';
 import { createGateway } from './gateway.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -60,17 +60,32 @@ const gateway = createGateway({
   // media URLs through the live socket.
   downloadMediaImpl: (msg, sock) => downloadMediaMessage(msg, 'buffer', {}, { logger: baileysLogger, reuploadRequest: sock?.updateMediaMessage }),
   toQrDataUrl: (qr) => QRCode.toDataURL(qr, { width: 320, margin: 2 }),
-  createSocket: async ({ state }) => makeWASocket({
-    auth: state,
-    version: waVersion,
-    logger: baileysLogger,
-    printQRInTerminal: false,
-    browser: ['UpLync AI', 'Chrome', '1.0.0'],
-    markOnlineOnConnect: false,
-    // Ask WhatsApp for the full chat history on (re)link so old
-    // conversations sync into UpLync instead of starting empty.
-    syncFullHistory: true,
-  }),
+  createSocket: async ({ state }) => {
+    // In-memory store: gives the gateway the chat list + oldest message
+    // keys that on-demand history fetch (fetchMessageHistory) needs, and
+    // lets Baileys retry media/decryption against known messages.
+    const store = makeInMemoryStore({ logger: baileysLogger });
+    const sock = makeWASocket({
+      auth: state,
+      version: waVersion,
+      logger: baileysLogger,
+      printQRInTerminal: false,
+      browser: ['UpLync AI', 'Chrome', '1.0.0'],
+      markOnlineOnConnect: false,
+      // Ask WhatsApp for the full chat history on (re)link so old
+      // conversations sync into UpLync instead of starting empty.
+      syncFullHistory: true,
+      getMessage: async (key) => {
+        try {
+          const m = await store.loadMessage(key.remoteJid, key.id);
+          return m?.message || undefined;
+        } catch { return undefined; }
+      },
+    });
+    store.bind(sock.ev);
+    sock.store = store;
+    return sock;
+  },
 });
 
 gateway.server.listen(PORT, HOST, () => {

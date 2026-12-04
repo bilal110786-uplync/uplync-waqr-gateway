@@ -15,6 +15,7 @@
 //   POST /sessions/:id/send          -> { ok, messageId }        { to, text }
 //   POST /sessions/:id/send-media    -> { ok, messageId }        { to, mediaUrl, caption? }
 //   POST /sessions/:id/send-location -> { ok, messageId }        { to, latitude, longitude, name?, address? }
+//   POST /sessions/:id/sync-history  -> { ok, chats, requested, forwarded } { chats?, count? }
 //   POST /sessions/:id/logout        -> { ok, sessionId, status }
 // status is one of: disconnected | qr | connecting | connected
 //
@@ -35,6 +36,8 @@ const SESSION_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const MAX_BODY = 1024 * 1024;
 const MAX_MEDIA_BYTES = 8 * 1024 * 1024; // matches the clone's upload cap
 const HISTORY_CAP = 200; // messages forwarded per history-sync event
+const HISTORY_FETCH_MAX_CHATS = 50; // chats per on-demand history request
+const HISTORY_FETCH_MAX_COUNT = 100; // messages requested per chat
 const WEBHOOK_QUEUE_CAP = 200;
 const WEBHOOK_MAX_ATTEMPTS = 20;
 const MEDIA_PLACEHOLDERS = { image: '[Photo]', video: '[Video]', document: '[Document]', audio: '[Audio]', sticker: '[Sticker]' };
@@ -284,10 +287,73 @@ export function createGateway(deps) {
       s = {
         id, sock: null, status: 'disconnected', qr: '', phone: '',
         starting: null, reconnectAttempts: 0, reconnectTimer: null, stopped: false,
+        // Chats this session has seen (jid -> { peer, oldestKey, oldestTs,
+        // newestTs }). On-demand history fetch needs each chat's oldest
+        // known message key; Baileys' messaging-history.set only fires on
+        // a fresh pairing, so restored sessions rely on this index (plus
+        // the Baileys store when server.js binds one).
+        knownChats: new Map(),
+        forwardMessage: null,
       };
       sessions.set(id, s);
     }
     return s;
+  }
+
+  function rememberChat(s, jid, key, tsSec) {
+    const chatJid = String(jid || '');
+    if (!chatJid.endsWith('@s.whatsapp.net') && !chatJid.endsWith('@lid')) return;
+    const ts = Number(tsSec) > 0 ? Number(tsSec) : Math.floor(Date.now() / 1000);
+    let entry = s.knownChats.get(chatJid);
+    if (!entry) {
+      entry = { jid: chatJid, peer: phoneFromJid(chatJid), oldestKey: null, oldestTs: 0, newestTs: 0 };
+      s.knownChats.set(chatJid, entry);
+    }
+    if (key && key.id) {
+      const k = { remoteJid: chatJid, id: String(key.id), fromMe: !!key.fromMe };
+      if (!entry.oldestKey || ts <= entry.oldestTs) { entry.oldestKey = k; entry.oldestTs = ts; }
+    }
+    if (ts > entry.newestTs) entry.newestTs = ts;
+    if (!entry.oldestTs) entry.oldestTs = ts;
+  }
+
+  function toChatJid(raw) {
+    const v = String(raw ?? '').trim();
+    if (v.endsWith('@s.whatsapp.net') || v.endsWith('@lid')) return v;
+    const digits = normalizePhone(v);
+    return isValidPhone(digits) ? digits + '@s.whatsapp.net' : '';
+  }
+
+  function storeChatJids(s) {
+    const out = [];
+    try {
+      const chats = s.sock?.store?.chats;
+      const all = typeof chats?.all === 'function' ? chats.all() : [];
+      for (const c of all || []) if (c?.id) out.push(String(c.id));
+    } catch { /* store is best-effort */ }
+    return out;
+  }
+
+  function storeOldestKey(s, jid) {
+    try {
+      const bucket = s.sock?.store?.messages?.[jid];
+      const arr = Array.isArray(bucket?.array) ? bucket.array : (typeof bucket?.all === 'function' ? bucket.all() : []);
+      let best = null;
+      for (const m of arr || []) {
+        if (!m?.key?.id) continue;
+        const ts = longToNumber(m.messageTimestamp);
+        if (!best || ts < best.ts) best = { ts, key: { remoteJid: jid, id: String(m.key.id), fromMe: !!m.key.fromMe } };
+      }
+      return best ? { key: best.key, ts: best.ts } : null;
+    } catch { return null; }
+  }
+
+  function knownForJid(s, jid) {
+    const direct = s.knownChats.get(jid);
+    if (direct) return direct;
+    const peer = phoneFromJid(jid);
+    for (const entry of s.knownChats.values()) if (entry.peer && entry.peer === peer) return entry;
+    return null;
   }
 
   // ---- Webhook delivery with a retry queue ----------------------------
@@ -349,13 +415,19 @@ export function createGateway(deps) {
     }).catch(() => {});
   }
 
-  function scheduleReconnect(s) {
+  function scheduleReconnect(s, delayOverride = null) {
     if (s.stopped || s.reconnectTimer) return;
-    const delay = Math.min(60000, 2000 * Math.pow(2, s.reconnectAttempts));
-    s.reconnectAttempts += 1;
+    // Exponential backoff 2s -> 60s cap. Restart-required closes (515)
+    // pass an explicit short delay: WhatsApp expects an immediate restart
+    // and they are not failures, so they do not raise the backoff.
+    const delay = delayOverride !== null ? delayOverride : Math.min(60000, 2000 * Math.pow(2, s.reconnectAttempts));
+    if (delayOverride === null) s.reconnectAttempts += 1;
     s.reconnectTimer = setTimeout(() => {
       s.reconnectTimer = null;
-      startSession(s.id).catch((e) => logger.warn?.(`[wa-qr] reconnect ${s.id}: ${e.message}`));
+      startSession(s.id).catch((e) => {
+        logger.warn?.(`[wa-qr] reconnect ${s.id}: ${e.message}`);
+        scheduleReconnect(s); // a failed start must not end the retry chain
+      });
     }, delay);
     if (typeof s.reconnectTimer.unref === 'function') s.reconnectTimer.unref();
   }
@@ -385,8 +457,12 @@ export function createGateway(deps) {
           if (s.sock !== sock) return;
           const { connection, lastDisconnect, qr } = update || {};
           if (qr) {
+            // Render first, then flip status, so a status poll never sees
+            // status 'qr' without the image attached.
+            const dataUrl = await toQrDataUrl(qr);
+            if (s.sock !== sock) return;
+            s.qr = dataUrl;
             s.status = 'qr';
-            s.qr = await toQrDataUrl(qr);
             emitStatus(s);
           }
           if (connection === 'open') {
@@ -408,6 +484,8 @@ export function createGateway(deps) {
             if (code === loggedOutCode) {
               // Logged out from the phone: clear auth so the next start
               // shows a fresh QR instead of looping on dead credentials.
+              // This is the ONLY close that surfaces a QR requirement;
+              // every other close reconnects from saved auth.
               s.status = 'disconnected';
               s.stopped = true;
               s.phone = '';
@@ -415,6 +493,20 @@ export function createGateway(deps) {
               clearAuthRemote(id).catch(() => {});
               logger.info?.(`[wa-qr] session ${id} logged out; auth cleared`);
               emitStatus(s);
+            } else if (code === 440) {
+              // Connection replaced: another linked session took over.
+              // Reconnecting would fight it and flap both sessions, so
+              // stop here with auth kept; an explicit start reconnects.
+              s.status = 'disconnected';
+              s.stopped = true;
+              logger.info?.(`[wa-qr] session ${id} replaced by another session; not reconnecting`);
+              emitStatus(s);
+            } else if (code === 515) {
+              // Restart required (normal after pairing / WA restarts):
+              // reconnect immediately from saved auth, no QR needed.
+              s.status = 'connecting';
+              emitStatus(s);
+              scheduleReconnect(s, 500);
             } else {
               s.status = 'connecting';
               emitStatus(s);
@@ -441,6 +533,7 @@ export function createGateway(deps) {
         }
         const content = extractContent(m?.message);
         if (!content) return; // protocol/reaction-only: nothing to show
+        rememberChat(s, String(m.key?.remoteJid || peer + '@s.whatsapp.net'), m.key, longToNumber(m.messageTimestamp));
         const fromMe = !!m.key?.fromMe;
         const payload = {
           sessionId: id, type: 'message',
@@ -477,6 +570,7 @@ export function createGateway(deps) {
         }
         await postWebhook(payload);
       }
+      s.forwardMessage = forwardMessage;
 
       sock.ev.on('messages.upsert', async (event) => {
         try {
@@ -492,6 +586,9 @@ export function createGateway(deps) {
       // dedupes by messageId and keeps the original timestamps.
       sock.ev.on('messaging-history.set', async (event) => {
         try {
+          for (const chat of event?.chats || []) {
+            if (chat?.id) rememberChat(s, String(chat.id), null, longToNumber(chat.conversationTimestamp));
+          }
           const msgs = Array.isArray(event?.messages) ? event.messages.slice() : [];
           if (!msgs.length) return;
           msgs.sort((a, b) => longToNumber(b?.messageTimestamp) - longToNumber(a?.messageTimestamp));
@@ -526,6 +623,18 @@ export function createGateway(deps) {
     })();
     try {
       return await s.starting;
+    } catch (e) {
+      // A failed start (auth load / socket creation) must not end the
+      // retry chain: stay in 'connecting' and reconnect with backoff.
+      // The auth backup is re-pulled on the next attempt when the local
+      // auth dir is empty, so a valid session restores without a QR.
+      logger.warn?.(`[wa-qr] start ${id} failed: ${e.message}`);
+      s.sock = null;
+      if (!s.stopped) {
+        s.status = 'connecting';
+        scheduleReconnect(s);
+      }
+      return s;
     } finally {
       s.starting = null;
     }
@@ -566,6 +675,7 @@ export function createGateway(deps) {
     if (!text || String(text).trim() === '') return { ok: false, http: 400, error: 'Message text is required.' };
     try {
       const sent = await s.sock.sendMessage(digits + '@s.whatsapp.net', { text: String(text) });
+      rememberChat(s, digits + '@s.whatsapp.net', sent?.key, Math.floor(Date.now() / 1000));
       return { ok: true, messageId: String(sent?.key?.id || '') };
     } catch (e) {
       return { ok: false, http: 502, error: 'WhatsApp send failed: ' + e.message };
@@ -594,6 +704,7 @@ export function createGateway(deps) {
         content = { image: { url: href }, caption: caption ? String(caption) : undefined };
       }
       const sent = await s.sock.sendMessage(digits + '@s.whatsapp.net', content);
+      rememberChat(s, digits + '@s.whatsapp.net', sent?.key, Math.floor(Date.now() / 1000));
       return { ok: true, messageId: String(sent?.key?.id || '') };
     } catch (e) {
       return { ok: false, http: 502, error: 'WhatsApp media send failed: ' + e.message };
@@ -617,10 +728,64 @@ export function createGateway(deps) {
       if (name) location.name = String(name);
       if (address) location.address = String(address);
       const sent = await s.sock.sendMessage(digits + '@s.whatsapp.net', { location });
+      rememberChat(s, digits + '@s.whatsapp.net', sent?.key, Math.floor(Date.now() / 1000));
       return { ok: true, messageId: String(sent?.key?.id || '') };
     } catch (e) {
       return { ok: false, http: 502, error: 'WhatsApp location send failed: ' + e.message };
     }
+  }
+
+  // On-demand history fetch. Baileys emits messaging-history.set on a
+  // fresh pairing only, so a session restored from the auth backup has
+  // no old chats until history is explicitly requested per chat via
+  // fetchMessageHistory. WhatsApp answers through messaging-history.set
+  // (handled above); when the library returns messages inline they are
+  // forwarded here through the same path. The clone dedupes by
+  // messageId, so overlapping deliveries are safe.
+  async function syncHistory(id, body = {}) {
+    const s = getSession(id);
+    if ((s.status !== 'connected' || !s.sock) && !(await waitConnected(s, 5000))) {
+      return { ok: false, http: 409, error: 'WhatsApp session is not connected. Scan the QR code to connect first.' };
+    }
+    if (typeof s.sock.fetchMessageHistory !== 'function') {
+      return { ok: false, http: 502, error: 'This WhatsApp library does not support on-demand history fetch.' };
+    }
+    const count = Math.max(1, Math.min(HISTORY_FETCH_MAX_COUNT, Math.floor(Number(body.count) || 50)));
+    const targets = [];
+    const seen = new Set();
+    const addTarget = (raw) => {
+      const jid = toChatJid(raw);
+      if (jid && !seen.has(jid)) { seen.add(jid); targets.push(jid); }
+    };
+    if (Array.isArray(body.chats)) body.chats.forEach(addTarget);
+    if (!targets.length) {
+      for (const jid of s.knownChats.keys()) addTarget(jid);
+      for (const jid of storeChatJids(s)) addTarget(jid);
+    }
+    const capped = targets.slice(0, HISTORY_FETCH_MAX_CHATS);
+    let requested = 0;
+    let forwarded = 0;
+    const errors = [];
+    for (const jid of capped) {
+      const known = knownForJid(s, jid);
+      const fromStore = known?.oldestKey ? null : storeOldestKey(s, jid);
+      const key = known?.oldestKey || fromStore?.key || { remoteJid: jid, id: '', fromMe: false };
+      const ts = known?.oldestTs || fromStore?.ts || Math.floor(Date.now() / 1000);
+      try {
+        const res = await s.sock.fetchMessageHistory(count, key, ts);
+        requested += 1;
+        const msgs = Array.isArray(res?.messages) ? res.messages : (Array.isArray(res) ? res : []);
+        if (msgs.length && s.forwardMessage) {
+          const sorted = msgs.slice().sort((a, b) => longToNumber(a?.messageTimestamp) - longToNumber(b?.messageTimestamp));
+          for (const m of sorted) { await s.forwardMessage(m, true); forwarded += 1; }
+        }
+      } catch (e) {
+        errors.push({ chat: jid, error: e.message });
+        logger.warn?.(`[wa-qr] sync-history ${id}/${jid}: ${e.message}`);
+      }
+    }
+    logger.info?.(`[wa-qr] session ${id}: history requested for ${requested}/${capped.length} chat(s), forwarded ${forwarded} inline message(s)`);
+    return { ok: true, sessionId: id, chats: capped.length, requested, forwarded, count, errors };
   }
 
   async function logout(id) {
@@ -636,6 +801,8 @@ export function createGateway(deps) {
     s.qr = '';
     s.phone = '';
     s.reconnectAttempts = 0;
+    s.knownChats.clear();
+    s.forwardMessage = null;
     fs.rmSync(authDirFor(id), { recursive: true, force: true });
     clearAuthRemote(id).catch(() => {});
     emitStatus(s);
@@ -725,6 +892,13 @@ export function createGateway(deps) {
           const r = await sendLocation(id, b.to, b.latitude, b.longitude, b.name, b.address);
           return sendJson(res, r.ok ? 200 : r.http, r.ok ? { ok: true, messageId: r.messageId } : { ok: false, error: r.error });
         }
+        if (req.method === 'POST' && action === 'sync-history') {
+          const b = await readBody(req);
+          const r = await syncHistory(id, b);
+          return sendJson(res, r.ok ? 200 : r.http, r.ok
+            ? { ok: true, sessionId: r.sessionId, chats: r.chats, requested: r.requested, forwarded: r.forwarded, count: r.count, errors: r.errors }
+            : { ok: false, error: r.error });
+        }
         if (req.method === 'POST' && action === 'logout') {
           const s = await logout(id);
           return sendJson(res, 200, statusPayload(s));
@@ -745,6 +919,7 @@ export function createGateway(deps) {
     server,
     sessions,
     startSession,
+    syncHistory,
     // Resume every saved session (called once at boot by server.js).
     async restoreAll() {
       let ids = [];

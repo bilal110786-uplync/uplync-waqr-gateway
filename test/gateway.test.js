@@ -10,6 +10,7 @@ import { createGateway, normalizePhone } from '../gateway.js';
 
 const SECRET = 'test-gateway-secret';
 let gateway, base, sessionsDir, fakeSock, sentMessages, webhookCalls;
+let webhookFailNext = 0; // number of upcoming webhook deliveries to fail
 
 function makeFakeSocket() {
   const ev = new EventEmitter();
@@ -57,8 +58,13 @@ before(async () => {
     toQrDataUrl: async (qr) => 'data:image/png;base64,FAKE-' + qr,
     createSocket: async () => { fakeSock = makeFakeSocket(); return fakeSock; },
     fetchImpl: async (url, opts) => {
+      if (webhookFailNext > 0) { webhookFailNext -= 1; throw new Error('clone unreachable'); }
       webhookCalls.push({ url, headers: opts.headers, body: JSON.parse(opts.body) });
-      return { ok: true, status: 200 };
+      return new Response('{"ok":true}', { status: 200, headers: { 'Content-Type': 'application/json' } });
+    },
+    downloadMediaImpl: async (msg) => {
+      if (msg?.key?.id === 'MEDIA-FAIL') throw new Error('download expired');
+      return Buffer.from('FAKE-MEDIA-BYTES-' + (msg?.key?.id || ''));
     },
   });
   await new Promise((r) => gateway.server.listen(0, r));
@@ -138,7 +144,7 @@ test('send text + media, validation, and message id', async () => {
   assert.equal(badMedia.status, 400);
 });
 
-test('incoming message webhook payload shape (groups and own messages skipped)', async () => {
+test('incoming message webhook payload shape (groups skipped, own messages echoed as out)', async () => {
   webhookCalls = [];
   fakeSock.ev.emit('messages.upsert', {
     type: 'notify',
@@ -146,19 +152,120 @@ test('incoming message webhook payload shape (groups and own messages skipped)',
       { key: { remoteJid: '923219876543@s.whatsapp.net', fromMe: false, id: 'IN-1' }, message: { conversation: 'Price please' }, messageTimestamp: 1764763200, pushName: 'Ahmed' },
       { key: { remoteJid: '120363@g.us', fromMe: false, id: 'IN-2' }, message: { conversation: 'group' }, messageTimestamp: 1764763200 },
       { key: { remoteJid: '923219876543@s.whatsapp.net', fromMe: true, id: 'IN-3' }, message: { conversation: 'mine' }, messageTimestamp: 1764763200 },
+      { key: { remoteJid: '923219876543@s.whatsapp.net', fromMe: false, id: 'IN-4' }, message: { reactionMessage: { text: '👍' } }, messageTimestamp: 1764763200 },
     ],
   });
   await tick();
-  assert.equal(webhookCalls.length, 1);
+  assert.equal(webhookCalls.length, 2);
   const p = webhookCalls[0].body;
   assert.equal(p.sessionId, 'org-7');
   assert.equal(p.type, 'message');
   assert.equal(p.from, '923219876543');
+  assert.equal(p.direction, 'in');
   assert.equal(p.text, 'Price please');
   assert.equal(p.messageId, 'IN-1');
   assert.equal(p.status, 'received');
   assert.equal(p.pushName, 'Ahmed');
   assert.equal(p.timestamp, new Date(1764763200 * 1000).toISOString());
+  const echo = webhookCalls[1].body;
+  assert.equal(echo.direction, 'out');
+  assert.equal(echo.status, 'sent');
+  assert.equal(echo.from, '923219876543');
+  assert.equal(echo.text, 'mine');
+  assert.equal(echo.messageId, 'IN-3');
+});
+
+test('incoming photo without caption forwards media bytes; failed download keeps a placeholder', async () => {
+  webhookCalls = [];
+  fakeSock.ev.emit('messages.upsert', {
+    type: 'notify',
+    messages: [
+      { key: { remoteJid: '923219876543@s.whatsapp.net', fromMe: false, id: 'MEDIA-1' }, message: { imageMessage: { mimetype: 'image/jpeg', fileLength: 2048 } }, messageTimestamp: 1764763200 },
+      { key: { remoteJid: '923219876543@s.whatsapp.net', fromMe: false, id: 'MEDIA-FAIL' }, message: { videoMessage: { mimetype: 'video/mp4', fileLength: 4096, caption: 'demo' } }, messageTimestamp: 1764763200 },
+      { key: { remoteJid: '923219876543@s.whatsapp.net', fromMe: false, id: 'MEDIA-BIG' }, message: { documentMessage: { mimetype: 'application/pdf', fileLength: 20 * 1024 * 1024, fileName: 'big.pdf' } }, messageTimestamp: 1764763200 },
+    ],
+  });
+  await tick();
+  assert.equal(webhookCalls.length, 3);
+  const img = webhookCalls[0].body;
+  assert.equal(img.mediaType, 'image');
+  assert.equal(img.mediaMime, 'image/jpeg');
+  assert.equal(img.text, '');
+  assert.equal(Buffer.from(img.mediaData, 'base64').toString(), 'FAKE-MEDIA-BYTES-MEDIA-1');
+  const vid = webhookCalls[1].body;
+  assert.equal(vid.mediaType, 'video');
+  assert.equal(vid.mediaData, undefined);
+  assert.equal(vid.text, 'demo');
+  const doc = webhookCalls[2].body;
+  assert.equal(doc.mediaType, 'document');
+  assert.equal(doc.fileName, 'big.pdf');
+  assert.equal(doc.mediaData, undefined);
+  assert.equal(doc.text, '[Document]');
+});
+
+test('LID chats resolve through remoteJidAlt; unmappable LIDs are skipped', async () => {
+  webhookCalls = [];
+  fakeSock.ev.emit('messages.upsert', {
+    type: 'notify',
+    messages: [
+      { key: { remoteJid: '12345678901234@lid', remoteJidAlt: '923464476299@s.whatsapp.net', fromMe: false, id: 'LID-1' }, message: { conversation: 'salam' }, messageTimestamp: 1764763200 },
+      { key: { remoteJid: '99999999999999@lid', fromMe: false, id: 'LID-2' }, message: { conversation: 'no mapping' }, messageTimestamp: 1764763200 },
+    ],
+  });
+  await tick();
+  assert.equal(webhookCalls.length, 1);
+  assert.equal(webhookCalls[0].body.from, '923464476299');
+  assert.equal(webhookCalls[0].body.text, 'salam');
+});
+
+test('history sync forwards oldest-first with history flag and respects the cap', async () => {
+  webhookCalls = [];
+  const messages = [];
+  for (let i = 0; i < 250; i++) {
+    messages.push({ key: { remoteJid: '923219876543@s.whatsapp.net', fromMe: i % 2 === 0, id: 'HIST-' + i }, message: { conversation: 'old ' + i }, messageTimestamp: 1700000000 + i * 60 });
+  }
+  fakeSock.ev.emit('messaging-history.set', { messages, chats: [] });
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(webhookCalls.length, 200);
+  assert.equal(webhookCalls[0].body.messageId, 'HIST-50'); // newest 200 kept, oldest of those first
+  assert.equal(webhookCalls[0].body.history, true);
+  assert.equal(webhookCalls[199].body.messageId, 'HIST-249');
+  assert.equal(webhookCalls[0].body.direction, 'out'); // HIST-50 fromMe
+  assert.equal(webhookCalls[0].body.timestamp, new Date((1700000000 + 50 * 60) * 1000).toISOString());
+});
+
+test('delivery/read receipts forward as receipt webhooks', async () => {
+  webhookCalls = [];
+  fakeSock.ev.emit('messages.update', [
+    { key: { remoteJid: '923219876543@s.whatsapp.net', fromMe: true, id: 'MSG-1' }, update: { status: 3 } },
+    { key: { remoteJid: '923219876543@s.whatsapp.net', fromMe: true, id: 'MSG-2' }, update: { status: 4 } },
+    { key: { remoteJid: '923219876543@s.whatsapp.net', fromMe: true, id: 'MSG-3' }, update: { status: 2 } },
+    { key: { remoteJid: '923219876543@s.whatsapp.net', fromMe: true, id: 'MSG-4' }, update: {} },
+  ]);
+  await tick();
+  assert.equal(webhookCalls.length, 2);
+  assert.deepEqual(
+    webhookCalls.map((c) => [c.body.type, c.body.messageId, c.body.status]),
+    [['receipt', 'MSG-1', 'delivered'], ['receipt', 'MSG-2', 'read']],
+  );
+});
+
+test('failed webhook deliveries are queued and flushed on retry', async () => {
+  webhookCalls = [];
+  webhookFailNext = 1;
+  fakeSock.ev.emit('messages.upsert', {
+    type: 'notify',
+    messages: [
+      { key: { remoteJid: '923219876543@s.whatsapp.net', fromMe: false, id: 'RETRY-1' }, message: { conversation: 'retry me' }, messageTimestamp: 1764763200 },
+    ],
+  });
+  await tick();
+  assert.equal(webhookCalls.length, 0); // first delivery failed
+  assert.equal(gateway.webhookQueue.length, 1);
+  await gateway.flushWebhookQueue();
+  assert.equal(webhookCalls.length, 1);
+  assert.equal(webhookCalls[0].body.messageId, 'RETRY-1');
+  assert.equal(gateway.webhookQueue.length, 0);
 });
 
 test('send while disconnected returns 409; logout clears auth', async () => {
@@ -238,4 +345,31 @@ test('PDF media is sent as a document, not an image', async () => {
   assert.equal(last.content.mimetype, 'application/pdf');
   assert.equal(last.content.fileName, 'invoice-inv-0003.pdf');
   assert.equal(last.content.caption, 'Invoice attached');
+});
+
+test('send-location sends a WhatsApp location message and validates coordinates', async () => {
+  await call('POST', '/sessions/org-10/start', {});
+  fakeSock.user = { id: '923001234567:1@s.whatsapp.net' };
+  fakeSock.ev.emit('connection.update', { connection: 'open' });
+  await tick();
+  const r = await call('POST', '/sessions/org-10/send-location', { to: '923464476299', latitude: 24.8608, longitude: 67.0011, name: 'UpLync Office', address: 'Karachi' });
+  assert.equal(r.status, 200);
+  assert.equal(r.json.ok, true);
+  assert.ok(r.json.messageId);
+  const last = sentMessages[sentMessages.length - 1];
+  assert.equal(last.jid, '923464476299@s.whatsapp.net');
+  assert.deepEqual(last.content.location, { degreesLatitude: 24.8608, degreesLongitude: 67.0011, name: 'UpLync Office', address: 'Karachi' });
+
+  const bare = await call('POST', '/sessions/org-10/send-location', { to: '923464476299', latitude: 24.86, longitude: 67.0 });
+  assert.equal(bare.status, 200);
+  assert.deepEqual(sentMessages[sentMessages.length - 1].content.location, { degreesLatitude: 24.86, degreesLongitude: 67 });
+
+  const badLat = await call('POST', '/sessions/org-10/send-location', { to: '923464476299', latitude: 91, longitude: 67 });
+  assert.equal(badLat.status, 400);
+  const badLng = await call('POST', '/sessions/org-10/send-location', { to: '923464476299', latitude: 24, longitude: -181 });
+  assert.equal(badLng.status, 400);
+  const badNum = await call('POST', '/sessions/org-10/send-location', { to: '923464476299', latitude: 'north', longitude: 67 });
+  assert.equal(badNum.status, 400);
+  const badPhone = await call('POST', '/sessions/org-10/send-location', { to: '123', latitude: 24, longitude: 67 });
+  assert.equal(badPhone.status, 400);
 });

@@ -339,7 +339,7 @@ export function createGateway(deps) {
 
   // All known contacts with names + profile pictures (for the clone's
   // name/avatar sync). Fetches pictures for chats that have none cached.
-  async function syncContacts(id) {
+  async function syncContacts(id, extraPeers = []) {
     const s = sessions.get(id);
     if (!s || !s.sock || s.status !== 'connected') return { ok: false, http: 409, error: 'WhatsApp session is not connected.' };
     const peers = new Map();
@@ -348,6 +348,17 @@ export function createGateway(deps) {
     }
     for (const peer of s.names.keys()) {
       if (!peers.has(peer)) peers.set(peer, peer + '@s.whatsapp.net');
+    }
+    // Chats the in-memory store knows (history events land there first).
+    for (const jid of storeChatJids(s)) {
+      const peer = phoneFromJid(jid);
+      if (peer && !peers.has(peer)) peers.set(peer, jid);
+    }
+    // Peers the clone already has conversations for (covers restarts
+    // where this process has not seen the chats yet).
+    for (const raw of extraPeers || []) {
+      const peer = normalizePhone(raw);
+      if (isValidPhone(peer) && !peers.has(peer)) peers.set(peer, peer + '@s.whatsapp.net');
     }
     const contacts = [];
     let fetched = 0;
@@ -644,6 +655,12 @@ export function createGateway(deps) {
             const cpeer = String(ct?.id || '').replace(/@.*$/, '');
             if (cname && /^\d+$/.test(cpeer)) s.names.set(cpeer, cname);
           }
+          clearTimeout(s._contactsPushT);
+          s._contactsPushT = setTimeout(() => {
+            syncContacts(id).then((r) => {
+              if (r.ok && r.contacts.length) postWebhook({ sessionId: id, type: 'contacts', contacts: r.contacts });
+            }).catch(() => {});
+          }, 6000);
         } catch (e) { logger.warn?.(`[wa-qr] contacts.upsert ${id}: ${e.message}`); }
       });
       sock.ev.on('messaging-history.set', async (event) => {
@@ -662,6 +679,14 @@ export function createGateway(deps) {
             if (cname && /^\d+$/.test(cpeer)) s.names.set(cpeer, cname);
           }
           const msgs = Array.isArray(event?.messages) ? event.messages.slice() : [];
+          // Names just landed from history: push names + pictures to the
+          // clone (debounced; history can arrive in several batches).
+          clearTimeout(s._contactsPushT);
+          s._contactsPushT = setTimeout(() => {
+            syncContacts(id).then((r) => {
+              if (r.ok && r.contacts.length) postWebhook({ sessionId: id, type: 'contacts', contacts: r.contacts });
+            }).catch(() => {});
+          }, 6000);
           if (!msgs.length) return;
           msgs.sort((a, b) => longToNumber(b?.messageTimestamp) - longToNumber(a?.messageTimestamp));
           const batch = msgs.slice(0, HISTORY_CAP).reverse();
@@ -972,7 +997,8 @@ export function createGateway(deps) {
             : { ok: false, error: r.error });
         }
         if (req.method === 'POST' && action === 'sync-contacts') {
-          const r = await syncContacts(id);
+          const b = await readBody(req);
+          const r = await syncContacts(id, Array.isArray(b.peers) ? b.peers : []);
           return sendJson(res, r.ok ? 200 : r.http, r.ok
             ? { ok: true, sessionId: r.sessionId, contacts: r.contacts }
             : { ok: false, error: r.error });

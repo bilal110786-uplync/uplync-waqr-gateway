@@ -71,3 +71,21 @@ gateway.server.listen(PORT, HOST, () => {
   logger.info(`Sessions directory: ${SESSIONS_DIR}`);
   gateway.restoreAll().catch((e) => logger.warn(`restore: ${e.message}`));
 });
+
+// Optional: ping the clone cron endpoint every 5 minutes so scheduled
+// posts go out even if an external pinger is blocked by the host.
+// Enable by setting CRON_KEY (same key as UpLync Settings -> Cron jobs).
+const CRON_KEY = process.env.CRON_KEY || '';
+if (CRON_KEY && WEBHOOK_URL) {
+  const cronUrl = WEBHOOK_URL.replace(/r=webhook-whatsapp-qr.*$/, 'r=cron') + '&key=' + encodeURIComponent(CRON_KEY);
+  const pingCron = async () => {
+    try {
+      const res = await fetch(cronUrl, { headers: { 'User-Agent': 'UpLync-Gateway-Cron/1.0' } });
+      logger.info(`Cron ping: HTTP ${res.status}`);
+    } catch (e) {
+      logger.warn(`Cron ping failed: ${e.message}`);
+    }
+  };
+  pingCron();
+  setInterval(pingCron, 5 * 60 * 1000);
+}

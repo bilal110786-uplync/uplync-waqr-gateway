@@ -37,6 +37,17 @@ try {
   logger.warn(`Could not fetch WhatsApp Web version, using library default: ${e.message}`);
 }
 
+// Baileys can surface internal promise timeouts (e.g. a pre-key upload
+// query timing out with Boom 408) as unhandled rejections. Those must
+// never take the whole gateway down: log and keep serving; the session
+// reconnect logic recovers the affected socket.
+process.on('unhandledRejection', (reason) => {
+  logger.error(`Unhandled rejection (gateway kept alive): ${reason && reason.message ? reason.message : reason}`);
+});
+process.on('uncaughtException', (err) => {
+  logger.error(`Uncaught exception (gateway kept alive): ${err && err.message ? err.message : err}`);
+});
+
 const gateway = createGateway({
   secret: SECRET,
   webhookUrl: WEBHOOK_URL,

@@ -241,6 +241,9 @@ export function createGateway(deps) {
 
       sock.ev.on('connection.update', async (update) => {
         try {
+          // Ignore events from a stale socket replaced by a reconnect;
+          // acting on them would null the live socket and flap the session.
+          if (s.sock !== sock) return;
           const { connection, lastDisconnect, qr } = update || {};
           if (qr) {
             s.status = 'qr';
@@ -248,6 +251,7 @@ export function createGateway(deps) {
             emitStatus(s);
           }
           if (connection === 'open') {
+            if (s.status === 'connected') return; // duplicate open event
             s.status = 'connected';
             s.qr = '';
             s.reconnectAttempts = 0;
@@ -258,8 +262,10 @@ export function createGateway(deps) {
           }
           if (connection === 'close') {
             const code = lastDisconnect?.error?.output?.statusCode;
+            logger.info?.(`[wa-qr] session ${id} connection closed (code ${code ?? 'unknown'})`);
             s.sock = null;
             s.qr = '';
+            try { sock.end?.(new Error('connection closed')); } catch { /* already gone */ }
             if (code === loggedOutCode) {
               // Logged out from the phone: clear auth so the next start
               // shows a fresh QR instead of looping on dead credentials.
@@ -319,9 +325,28 @@ export function createGateway(deps) {
     return out;
   }
 
+  // A send can land while the socket is mid-reconnect (host sleep/wake,
+  // WhatsApp restart-required close). Wait briefly for the connection to
+  // open instead of failing instantly with "not connected".
+  async function waitConnected(s, maxMs = 12000) {
+    // No saved auth means the session was never linked (or was logged
+    // out): a QR scan is required, so fail fast instead of waiting.
+    let hasAuth = false;
+    try { hasAuth = fs.readdirSync(authDirFor(s.id)).length > 0; } catch { hasAuth = false; }
+    if (!hasAuth && s.status !== 'connecting') return false;
+    const deadline = Date.now() + maxMs;
+    while (Date.now() < deadline) {
+      if (s.status === 'connected' && s.sock) return true;
+      if (s.status === 'qr' || s.stopped) return false; // needs a fresh scan
+      if (!s.sock && !s.starting) startSession(s.id).catch(() => {});
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    return s.status === 'connected' && !!s.sock;
+  }
+
   async function sendText(id, to, text) {
     const s = getSession(id);
-    if (s.status !== 'connected' || !s.sock) {
+    if ((s.status !== 'connected' || !s.sock) && !(await waitConnected(s))) {
       return { ok: false, http: 409, error: 'WhatsApp session is not connected. Scan the QR code to connect first.' };
     }
     const digits = normalizePhone(to);
@@ -337,7 +362,7 @@ export function createGateway(deps) {
 
   async function sendMedia(id, to, mediaUrl, caption) {
     const s = getSession(id);
-    if (s.status !== 'connected' || !s.sock) {
+    if ((s.status !== 'connected' || !s.sock) && !(await waitConnected(s))) {
       return { ok: false, http: 409, error: 'WhatsApp session is not connected. Scan the QR code to connect first.' };
     }
     const digits = normalizePhone(to);
@@ -346,10 +371,17 @@ export function createGateway(deps) {
     try { url = new URL(String(mediaUrl || '')); } catch { return { ok: false, http: 400, error: 'A valid http(s) media URL is required.' }; }
     if (url.protocol !== 'http:' && url.protocol !== 'https:') return { ok: false, http: 400, error: 'A valid http(s) media URL is required.' };
     try {
-      const sent = await s.sock.sendMessage(digits + '@s.whatsapp.net', {
-        image: { url: url.toString() },
-        caption: caption ? String(caption) : undefined,
-      });
+      const href = url.toString();
+      const path = url.pathname.toLowerCase();
+      let content;
+      if (path.endsWith('.pdf')) {
+        content = { document: { url: href }, mimetype: 'application/pdf', fileName: path.split('/').pop() || 'document.pdf', caption: caption ? String(caption) : undefined };
+      } else if (/\.(mp4|mov|webm)$/.test(path)) {
+        content = { video: { url: href }, caption: caption ? String(caption) : undefined };
+      } else {
+        content = { image: { url: href }, caption: caption ? String(caption) : undefined };
+      }
+      const sent = await s.sock.sendMessage(digits + '@s.whatsapp.net', content);
       return { ok: true, messageId: String(sent?.key?.id || '') };
     } catch (e) {
       return { ok: false, http: 502, error: 'WhatsApp media send failed: ' + e.message };
